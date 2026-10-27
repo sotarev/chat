@@ -12,7 +12,9 @@ info:
     **В данной спецификации** сообщения Finchat представлены как виртуальные `POST`-операции
     исключительно для документирования. Это НЕ существующие HTTP-маршруты:
     нельзя выполнять HTTP POST /calls/join или использовать сгенерированный REST-клиент для сигналинга.
-    Отправляйте JSON из requestBody по авторизованному WebSocket (либо JSON payload через gRPC).
+    Отправляйте JSON из requestBody по WebSocket (либо JSON payload через gRPC).
+    Для защищённых команд сначала авторизуйтесь. Восстановление пароля выполняется
+    после `{hi}` в неавторизованной сессии: `/auth/reset/sms` → `/auth/reset/confirm` → `/login`.
     Реальные HTTPS-маршруты звонков помечены тегом Calls HTTP и имеют отдельный HTTPS servers.
 
     **Порядок интеграции звонков:** hi → login → подписка на me и нужный чат → start или ожидание invite →
@@ -199,6 +201,146 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/reset/sms:
+    post:
+      tags: [Auth]
+      operationId: requestWordcolorResetSMS
+      summary: Запросить или повторно отправить SMS для восстановления пароля
+      description: |
+        Виртуальная операция документации, не HTTP-маршрут. После `{hi}` отправьте
+        сообщение `{login}` по WebSocket в неавторизованной сессии.
+        `scheme` должен быть `reset`, а `secret` — стандартная Base64-кодировка
+        UTF-8 строки `wordcolor:tel:<номер телефона>`.
+        Укажите ранее подтверждённый номер в формате E.164, например `+375291234567`.
+
+        Для повторной отправки используйте то же сообщение с новым `id`.
+        Между попытками должно пройти не менее **60 секунд**; допускается не более
+        **3 попыток за последние 24 часа**, включая первую. Лимит общий для всех
+        сессий, экземпляров сервера и схем восстановления на один нормализованный номер.
+        Регистрация и подтверждение телефона этим лимитом не ограничиваются.
+        Ошибки после резервирования попытки, включая ошибки доставки SMS, расходуют лимит.
+
+        При превышении лимита возвращается `ctrl.code: 429` и `ctrl.params.retry_after`
+        — время ожидания в секундах. SMS не отправляется, действующий код не меняется.
+        Разрешённая повторная отправка заменяет предыдущий код.
+
+        Успешный ответ содержит `ctrl.code: 301` и `text: auth reset`.
+        Это код сообщения протокола, а не HTTP-перенаправление и не подтверждение доставки SMS.
+        Для неизвестного номера возвращается такой же ответ без отправки SMS.
+        Пароль на этом этапе не изменяется. Для завершения используйте `/auth/reset/confirm`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WordcolorResetSMSRequest'
+            example:
+              login:
+                id: "reset-request-1"
+                scheme: "reset"
+                secret: "d29yZGNvbG9yOnRlbDorMzc1MjkxMjM0NTY3"
+      responses:
+        '301':
+          description: Запрос обработан; доставка SMS не гарантируется, вход не выполнен
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CtrlResponse'
+              example:
+                ctrl:
+                  id: "reset-request-1"
+                  code: 301
+                  text: "auth reset"
+                  ts: "2026-10-27T12:00:00Z"
+        '429':
+          description: Повторная отправка пока запрещена или исчерпан лимит за 24 часа
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SMSResetLimitResponse'
+              example:
+                ctrl:
+                  id: "reset-request-2"
+                  code: 429
+                  text: "SMS sending limit exceeded"
+                  params:
+                    retry_after: 60
+                  ts: "2026-10-27T12:00:00Z"
+        'default':
+          description: Некорректный запрос, недоступная схема восстановления или ошибка сервера
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CtrlResponse'
+
+  /auth/reset/confirm:
+    post:
+      tags: [Auth]
+      operationId: confirmWordcolorResetSMS
+      summary: Подтвердить SMS и получить новый пароль wordcolor
+      description: |
+        Виртуальная операция документации, не HTTP-маршрут. После `{hi}` отправьте
+        сообщение `{acc}` по WebSocket в неавторизованной сессии.
+        Укажите `scheme: wordcolor`, `tmpscheme: code` и `tmpsecret` — стандартную
+        Base64-кодировку UTF-8 строки `<код из SMS>:tel:<номер телефона>`.
+        Номер должен совпадать с нормализованным номером запроса SMS (формат E.164).
+        Не передавайте `secret` и не указывайте `user: new`: сервер сам создаёт новый пароль
+        для существующего пользователя, определённого по SMS-коду.
+
+        После успешной проверки сервер сохраняет новый пароль и возвращает в `ctrl.params`
+        два случайных слова из справочника (`word1`, `word2`) и строку из восьми случайных
+        цифр (`digits`). Сохраняйте ведущие нули в `digits`.
+        Новый пароль — конкатенация `word1 + word2 + digits` без разделителей и без цвета.
+        При хешировании и последующем входе пароль приводится к нижнему регистру.
+        Логин остаётся прежним; старый пароль больше не подходит.
+
+        При неверном коде пароль не меняется и его компоненты не возвращаются.
+        После успешной проверки код удаляется; если последующее сохранение пароля завершилось
+        ошибкой, потребуется новый запрос SMS с учётом лимитов отправки.
+        Автоматический вход не выполняется. Для входа отправьте обычный `{login}`
+        с `scheme: wordcolor` и `secret: base64(логин + ":" + word1 + word2 + digits)`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WordcolorResetConfirmRequest'
+            example:
+              acc:
+                id: "reset-confirm-1"
+                scheme: "wordcolor"
+                tmpscheme: "code"
+                tmpsecret: "MTIzNDU2OnRlbDorMzc1MjkxMjM0NTY3"
+      responses:
+        '200':
+          description: Новый пароль сохранён; его части возвращены в params
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WordcolorResetSuccessResponse'
+              example:
+                ctrl:
+                  id: "reset-confirm-1"
+                  code: 200
+                  text: "ok"
+                  params:
+                    word1: "река"
+                    word2: "лес"
+                    digits: "01234567"
+                  ts: "2026-10-27T12:01:00Z"
+        '401':
+          description: Неверный или отсутствующий SMS-код либо исчерпаны попытки проверки
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CtrlResponse'
+        'default':
+          description: Некорректный запрос, уже авторизованная сессия или ошибка сервера
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CtrlResponse'
 
   /get_words:
     post:
@@ -418,7 +560,7 @@ paths:
       x-transport: finchat
       description: |
         Виртуальная операция документации. HTTP-маршрута /calls/start НЕ существует.
-        Отправить pub через авторизованное соединение Finchat после подписки на чат. usr… — личный чат, grp… — группа. aonly=true ограничивает публикацию микрофоном; false разрешает видео. Сервер создаёт новую комнату на каждый звонок. Ответы приходят отдельно: ctrl.params.seq и приватный info с CallToken. Повторный активный звонок в том же чате: ctrl.code=486.
+        Отправить pub через авторизованное соединение Finchat после подписки на чат. usr… — личный чат, grp… — группа. aonly=true задаёт начальный аудиорежим с выключенной камерой; false — начальный видеорежим. JWT допускает публикацию камеры в обоих режимах. Включение камеры во время разговора выполняется через LiveKit SDK без нового звонка или JWT и только по действию пользователя. aonly/audioOnly сохраняют исходный режим; текущее видео определяйте по трекам SDK. Сервер создаёт новую комнату на каждый звонок. Ответы приходят отдельно: ctrl.params.seq и приватный info с CallToken. Повторный активный звонок в том же чате: ctrl.code=486.
       requestBody:
         required: true
         content:
@@ -701,7 +843,7 @@ components:
               required: [webrtc]
               properties:
                 webrtc: {type: string, const: started}
-                aonly: {type: boolean, default: false}
+                aonly: {type: boolean, default: false, description: 'Начальный аудиорежим, не запрет публикации камеры во время разговора'}
             content:
               description: Содержимое сообщения истории, например «Аудиозвонок».
               type: string
@@ -1299,6 +1441,109 @@ components:
               type: array
               items:
                 $ref: '#/components/schemas/Credential'
+
+    WordcolorResetSMSRequest:
+      type: object
+      required: [login]
+      description: Запрос SMS восстановления; также используется для повторной отправки
+      properties:
+        login:
+          type: object
+          required: [id, scheme, secret]
+          properties:
+            id:
+              type: string
+              description: Идентификатор запроса для сопоставления с ответом
+            scheme:
+              type: string
+              enum: [reset]
+              description: Схема запроса восстановления пароля
+            secret:
+              type: string
+              format: byte
+              description: 'Base64 строки wordcolor:tel:+375291234567; номер ранее подтверждён пользователем'
+              example: "d29yZGNvbG9yOnRlbDorMzc1MjkxMjM0NTY3"
+
+    WordcolorResetConfirmRequest:
+      type: object
+      required: [acc]
+      description: Подтверждение SMS и генерация нового пароля без передачи поля secret
+      properties:
+        acc:
+          type: object
+          additionalProperties: false
+          required: [id, scheme, tmpscheme, tmpsecret]
+          properties:
+            id:
+              type: string
+              description: Идентификатор запроса для сопоставления с ответом
+            scheme:
+              type: string
+              enum: [wordcolor]
+              description: Схема, пароль которой нужно заменить
+            tmpscheme:
+              type: string
+              enum: [code]
+              description: Временная аутентификация по SMS-коду
+            tmpsecret:
+              type: string
+              format: byte
+              description: 'Base64 строки <код из SMS>:tel:<номер в E.164>, например 123456:tel:+375291234567'
+              example: "MTIzNDU2OnRlbDorMzc1MjkxMjM0NTY3"
+
+    WordcolorResetSuccessResponse:
+      type: object
+      required: [ctrl]
+      description: Пароль успешно заменён; сессия остаётся неавторизованной
+      properties:
+        ctrl:
+          type: object
+          required: [id, code, text, params, ts]
+          properties:
+            id: { type: string, description: Идентификатор запроса }
+            code: { type: integer, enum: [200], description: Код успешной смены пароля }
+            text: { type: string, example: "ok", description: Текст результата }
+            ts: { type: string, format: date-time, description: Время ответа сервера }
+            params:
+              type: object
+              required: [word1, word2, digits]
+              properties:
+                word1:
+                  type: string
+                  minLength: 1
+                  description: Первое случайное слово из справочника
+                word2:
+                  type: string
+                  minLength: 1
+                  description: Второе случайное слово из справочника
+                digits:
+                  type: string
+                  pattern: '^[0-9]{8}$'
+                  description: Восемь случайных цифр; ведущие нули являются частью пароля
+                  example: "01234567"
+
+    SMSResetLimitResponse:
+      type: object
+      required: [ctrl]
+      description: Лимит отправки SMS; текущий код не изменён
+      properties:
+        ctrl:
+          type: object
+          required: [id, code, text, params, ts]
+          properties:
+            id: { type: string, description: Идентификатор запроса }
+            code: { type: integer, enum: [429], description: Код превышения лимита отправок }
+            text: { type: string, example: "SMS sending limit exceeded", description: Текст ошибки }
+            ts: { type: string, format: date-time, description: Время ответа сервера }
+            params:
+              type: object
+              required: [retry_after]
+              properties:
+                retry_after:
+                  type: integer
+                  minimum: 1
+                  description: Через сколько секунд разрешена следующая попытка отправки
+                  example: 60
 
     Credential:
       type: object
