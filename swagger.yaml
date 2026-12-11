@@ -551,6 +551,62 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CtrlResponse'
+  /reactions/set:
+    post:
+      tags: [Reactions]
+      operationId: setMessageReaction
+      summary: "[WS] Добавить или снять реакцию на сообщение"
+      x-websocket: true
+      x-transport: finchat
+      description: |
+        После hi и login подпишитесь на личный или групповой чат с правом чтения.
+        Отправьте set.reaction отдельной командой. Для добавления передайте active=true
+        и код из ctrl.params.reactions.enabled. Для снятия передайте active=false
+        и тот же код, в том числе если его уже отключили в каталоге.
+        Лимит действует на разные коды одного пользователя для одного сообщения.
+        Повтор команды идемпотентен. При снижении лимита ранее поставленные реакции сохраняются.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReactionSetRequest'
+            examples:
+              add:
+                value: {set: {id: r1, topic: grpExample, reaction: {seq: 42, code: heart, active: true}}}
+              remove:
+                value: {set: {id: r2, topic: grpExample, reaction: {seq: 42, code: heart, active: false}}}
+      responses:
+        '200':
+          description: |
+            Сервер подтверждает команду сообщением ctrl. После изменения состояния
+            подписанные читатели получают отдельное info с what=reaction и номером сообщения.
+            Обновите это сообщение запросом
+            `{"get":{"id":"g1","topic":"grpExample","what":"data","data":{"since":42,"before":43}}}`.
+            После переподключения повторно запросите историю для видимых сообщений.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CtrlResponse'
+              example: {ctrl: {id: r1, topic: grpExample, code: 200, text: ok}}
+        default:
+          description: |
+            Код ошибки передаётся в ctrl.code. 400 — неверные поля команды,
+            401 — требуется авторизация, 403 — нет доступа к операции,
+            404 — сообщение отсутствует или скрыто для пользователя,
+            409 — несколько видимых сообщений имеют этот seq в одном топике,
+            422 — добавляемый код отключён или достигнут лимит разных реакций,
+            501 — хранилище сервера не поддерживает реакции.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CtrlResponse'
+              example: {ctrl: {id: r1, topic: grpExample, code: 409, text: duplicate message sequence number}}
+      x-server-messages:
+        changed:
+          $ref: '#/components/schemas/ReactionChangedInfo'
+        history:
+          $ref: '#/components/schemas/MessageWithReactions'
   /calls/start:
     post:
       tags: [Calls (Finchat)]
@@ -828,6 +884,78 @@ components:
               - $ref: '#/components/schemas/CallPrivateInfo'
               - $ref: '#/components/schemas/CallCtrlResponse'
   schemas:
+    ReactionCode:
+      type: string
+      pattern: '^[a-z][a-z0-9_]{0,31}$'
+      example: heart
+    ReactionCatalog:
+      type: object
+      description: Настройки первого hi при поддержке реакций. Клиент сопоставляет коды со своими иконками.
+      required: [enabled, max_per_user]
+      properties:
+        enabled:
+          type: array
+          description: Доступные для добавления коды в порядке показа. Пустой список отключает добавление.
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ReactionCode'
+        max_per_user:
+          type: integer
+          minimum: 1
+          default: 3
+          description: Максимальное число разных реакций пользователя на одно сообщение.
+    ReactionSetRequest:
+      type: object
+      required: [set]
+      properties:
+        set:
+          type: object
+          required: [topic, reaction]
+          properties:
+            id: {type: string, description: Идентификатор запроса для сопоставления с ctrl.id.}
+            topic: {type: string, example: grpExample}
+            reaction:
+              type: object
+              required: [seq, code, active]
+              properties:
+                seq: {type: integer, minimum: 1, maximum: 2147483647}
+                code:
+                  $ref: '#/components/schemas/ReactionCode'
+                active: {type: boolean, description: "true — добавить, false — снять."}
+    ReactionChangedInfo:
+      type: object
+      required: [info]
+      properties:
+        info:
+          type: object
+          required: [topic, what, seq]
+          properties:
+            topic: {type: string}
+            what: {type: string, const: reaction}
+            seq: {type: integer, minimum: 1}
+      example: {info: {topic: grpExample, what: reaction, seq: 42}}
+    MessageWithReactions:
+      type: object
+      description: Сообщение истории. Отсутствие data.reactions означает, что у сообщения нет реакций.
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [topic, seq]
+          properties:
+            topic: {type: string}
+            seq: {type: integer, minimum: 1}
+            reactions:
+              type: array
+              items:
+                type: object
+                required: [code, count]
+                properties:
+                  code:
+                    $ref: '#/components/schemas/ReactionCode'
+                  count: {type: integer, minimum: 1, description: Число пользователей с этой реакцией.}
+                  mine: {type: boolean, default: false, description: Передаётся при наличии реакции текущего пользователя.}
+      example: {data: {topic: grpExample, seq: 42, reactions: [{code: heart, count: 2, mine: true}]}}
     CallStartRequest:
       type: object
       required: [pub]
@@ -1708,6 +1836,9 @@ components:
               properties:
                 ver: { type: string, example: "0.22" }
                 build: { type: string, example: "finchat/0.22" }
+                reactions:
+                  $ref: '#/components/schemas/ReactionCatalog'
+                  example: {enabled: [like, heart, laugh], max_per_user: 3}
             ts: { type: string, format: date-time }
 
     AuthSuccessResponse:
@@ -1832,6 +1963,8 @@ components:
           ts: "2026-03-27T10:00:00.000Z"
 
 tags:
+  - name: Reactions
+    description: Реакции на сообщения личных и групповых чатов по WebSocket.
   - name: Calls (Finchat)
     description: Виртуальные операции сигналинга по авторизованному Finchat WebSocket/gRPC. Не REST endpoints.
   - name: Calls HTTP
