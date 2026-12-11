@@ -551,6 +551,49 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CtrlResponse'
+  /reactions/get:
+    post:
+      tags: [Reactions]
+      operationId: getMessageReactions
+      summary: "[WS] Обновить реакции закешированных сообщений"
+      x-websocket: true
+      x-transport: finchat
+      description: |
+        После подписки на личный или групповой чат отправьте отдельную команду get
+        с what=reactions. Передайте от 1 до 100 различных положительных seq одного топика.
+        Повторы учитываются один раз. Сервер возвращает видимые сообщения в порядке
+        первого появления в запросе. Скрытые, удалённые и отсутствующие сообщения пропускаются.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GetReactionsRequest'
+            example: {get: {id: r1, topic: grpExample, what: reactions, reactions: {seq: [42, 43, 51]}}}
+      responses:
+        '200':
+          description: |
+            Ответ приходит в meta с идентификатором запроса. Для каждого успешного элемента
+            замените весь список реакций, включая пустой. Код 409 относится только к
+            неоднозначному seq. Если видимых сообщений нет, meta.reactions содержит пустой массив.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReactionBatchResponse'
+              example:
+                meta:
+                  id: r1
+                  topic: grpExample
+                  reactions:
+                    - {seq: 42, reactions: [{code: heart, count: 3, mine: true}]}
+                    - {seq: 43, reactions: []}
+                    - {seq: 51, code: 409}
+        default:
+          description: Ошибка запроса в ctrl.code. 400 — некорректный список, 403 — нет доступа, 501 — хранилище не поддерживает реакции.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CtrlResponse'
   /reactions/set:
     post:
       tags: [Reactions]
@@ -581,9 +624,10 @@ paths:
           description: |
             Сервер подтверждает команду сообщением ctrl. После изменения состояния
             подписанные читатели получают отдельное info с what=reaction и номером сообщения.
-            Обновите это сообщение запросом
-            `{"get":{"id":"g1","topic":"grpExample","what":"data","data":{"since":42,"before":43}}}`.
-            После переподключения повторно запросите историю для видимых сообщений.
+            Замените список у сообщения на info.reactions. Счётчики общие для всех читателей,
+            mine относится к получателю. После снятия последней реакции приходит reactions: [].
+            Если старый сервер прислал info без поля reactions, запросите сообщение через get.data.
+            После переподключения обновите закешированные сообщения пакетным get.reactions.
           content:
             application/json:
               schema:
@@ -922,18 +966,78 @@ components:
                 code:
                   $ref: '#/components/schemas/ReactionCode'
                 active: {type: boolean, description: "true — добавить, false — снять."}
+    GetReactionsRequest:
+      type: object
+      required: [get]
+      properties:
+        get:
+          type: object
+          required: [what, topic, reactions]
+          properties:
+            id: {type: string}
+            what: {const: reactions}
+            topic: {type: string}
+            reactions:
+              type: object
+              required: [seq]
+              properties:
+                seq:
+                  type: array
+                  minItems: 1
+                  description: До 100 уникальных номеров после удаления повторов.
+                  items: {type: integer, minimum: 1, maximum: 2147483647}
+    ReactionBatchResponse:
+      type: object
+      required: [meta]
+      properties:
+        meta:
+          type: object
+          required: [topic, reactions]
+          properties:
+            id: {type: string}
+            topic: {type: string}
+            ts: {type: string, format: date-time}
+            reactions:
+              type: array
+              maxItems: 100
+              items:
+                type: object
+                required: [seq]
+                properties:
+                  seq: {type: integer, minimum: 1}
+                  reactions:
+                    $ref: '#/components/schemas/MessageReactionList'
+                  code: {type: integer, const: 409}
+                oneOf:
+                  - required: [reactions]
+                  - required: [code]
     ReactionChangedInfo:
       type: object
       required: [info]
       properties:
         info:
           type: object
-          required: [topic, what, seq]
+          required: [topic, what, seq, reactions]
           properties:
+            reactions:
+              $ref: '#/components/schemas/MessageReactionList'
             topic: {type: string}
             what: {type: string, const: reaction}
             seq: {type: integer, minimum: 1}
-      example: {info: {topic: grpExample, what: reaction, seq: 42}}
+      examples:
+        - {info: {topic: grpExample, what: reaction, seq: 42, reactions: [{code: heart, count: 1, mine: true}]}}
+        - {info: {topic: grpExample, what: reaction, seq: 42, reactions: [{code: heart, count: 1}]}}
+        - {info: {topic: grpExample, what: reaction, seq: 42, reactions: []}}
+    MessageReactionList:
+      type: array
+      items:
+        type: object
+        required: [code, count]
+        properties:
+          code:
+            $ref: '#/components/schemas/ReactionCode'
+          count: {type: integer, minimum: 1, description: Число пользователей с этой реакцией.}
+          mine: {type: boolean, default: false, description: Передаётся при наличии реакции текущего пользователя.}
     MessageWithReactions:
       type: object
       description: Сообщение истории. Отсутствие data.reactions означает, что у сообщения нет реакций.
@@ -946,15 +1050,7 @@ components:
             topic: {type: string}
             seq: {type: integer, minimum: 1}
             reactions:
-              type: array
-              items:
-                type: object
-                required: [code, count]
-                properties:
-                  code:
-                    $ref: '#/components/schemas/ReactionCode'
-                  count: {type: integer, minimum: 1, description: Число пользователей с этой реакцией.}
-                  mine: {type: boolean, default: false, description: Передаётся при наличии реакции текущего пользователя.}
+              $ref: '#/components/schemas/MessageReactionList'
       example: {data: {topic: grpExample, seq: 42, reactions: [{code: heart, count: 2, mine: true}]}}
     CallStartRequest:
       type: object
